@@ -9,7 +9,9 @@
 //!   keepalive interval in milliseconds (4, 0 means off) and its reorder bound in KiB (4).
 //! - Responder, accepted: `"LLNK"`, 0, chosen version (2), length (2), Noise message 2.
 //!   Message 2 carries the chosen version again (2), the responder's stream window (4), its
-//!   keepalive interval (4) and its reorder bound in KiB (4).
+//!   keepalive interval (4) and its reorder bound in KiB (4). From version 2 on it also carries
+//!   the responder's instance id (32), which names the table of sessions of the process that
+//!   answered, see SPEC.md letify-link, Session item 1.
 //! - Initiator, confirmation: 64 bytes, the seal under the initiator-to-responder key with the
 //!   reserved nonce `CONFIRM_NONCE` of `CONFIRM_TAG` and a random 32-byte join secret. The
 //!   responder returns a session only after this record opens.
@@ -33,6 +35,24 @@ const CONFIRM_TAG: &[u8; 16] = b"letify-confirm-1";
 const CONFIRM_NONCE: u64 = u64::MAX - 1;
 const CONFIRM_LEN: usize = 16 + 32 + 16;
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+/// The first protocol version whose sessions carry the responder instance id, join with an
+/// instance tag and may be refused as unknown. Version 1 is the wire of letify-link 3.0.
+pub(crate) const INSTANCE_VERSION: u16 = 2;
+
+/// A responder instance id: names the table of sessions of one acceptor, and so of one process.
+pub(crate) type Instance = [u8; 32];
+
+/// A fresh random instance id.
+pub(crate) fn new_instance() -> Instance {
+    let mut id = [0u8; 32];
+    getrandom::getrandom(&mut id).expect("the operating system has a random source");
+    id
+}
+
+/// The length of the payload of message 2 for `version`.
+fn reply_len(version: u16) -> usize {
+    if version >= INSTANCE_VERSION { 46 } else { 14 }
+}
 
 /// What a finished handshake yields.
 pub(crate) struct Established {
@@ -47,6 +67,8 @@ pub(crate) struct Established {
     pub session_id: [u8; 16],
     /// The random secret the initiator chose, which authenticates join tokens.
     pub join_secret: [u8; 32],
+    /// The instance id of the responder, in a session of version 2 or later.
+    pub responder_instance: Option<Instance>,
 }
 
 fn hs_err(why: impl std::fmt::Display) -> Error {
@@ -148,11 +170,11 @@ async fn initiate_inner<T: AsyncRead + AsyncWrite + Unpin>(
     read_exact(t, &mut reply).await?;
     let mut body = vec![0u8; 1024];
     let n = hs.read_message(&reply, &mut body).map_err(hs_err)?;
-    if n != 14
-        || u16::from_be_bytes([body[0], body[1]]) != chosen
-        || !cfg.versions.contains(&chosen)
-    {
+    if u16::from_be_bytes([body[0], body[1]]) != chosen || !cfg.versions.contains(&chosen) {
         return Err(hs_err("the chosen version is not the one the header named"));
+    }
+    if n != reply_len(chosen) {
+        return Err(hs_err("the second message carries an unexpected payload"));
     }
     let peer_window = u32::from_be_bytes([body[2], body[3], body[4], body[5]]);
     let peer_keepalive =
@@ -166,6 +188,9 @@ async fn initiate_inner<T: AsyncRead + AsyncWrite + Unpin>(
         peer_keepalive,
         peer_reorder << 10,
     )?;
+    if chosen >= INSTANCE_VERSION {
+        est.responder_instance = Some(body[14..46].try_into().unwrap());
+    }
     // The confirmation shows the responder that this side holds the ephemeral key of this
     // handshake, so a replayed message 1 cannot end in a session.
     let mut join_secret = [0u8; 32];
@@ -184,16 +209,21 @@ async fn initiate_inner<T: AsyncRead + AsyncWrite + Unpin>(
     Ok(est)
 }
 
-/// Run the responder side over `t`.
+/// Run the responder side over `t`. `instance` is the instance id this side names itself by in
+/// a session of version 2 or later.
 pub(crate) async fn respond<T: AsyncRead + AsyncWrite + Unpin>(
     t: &mut T,
     id: &Identity,
     policy: &PeerPolicy,
     cfg: &Config,
+    instance: Instance,
 ) -> Result<Established> {
-    tokio::time::timeout(cfg.handshake_timeout, respond_inner(t, id, policy, cfg))
-        .await
-        .map_err(|_| hs_err("timed out"))?
+    tokio::time::timeout(
+        cfg.handshake_timeout,
+        respond_inner(t, id, policy, cfg, instance),
+    )
+    .await
+    .map_err(|_| hs_err("timed out"))?
 }
 
 async fn respond_inner<T: AsyncRead + AsyncWrite + Unpin>(
@@ -201,6 +231,7 @@ async fn respond_inner<T: AsyncRead + AsyncWrite + Unpin>(
     id: &Identity,
     policy: &PeerPolicy,
     cfg: &Config,
+    instance: Instance,
 ) -> Result<Established> {
     let mut head = [0u8; 10];
     read_exact(t, &mut head).await?;
@@ -264,6 +295,9 @@ async fn respond_inner<T: AsyncRead + AsyncWrite + Unpin>(
     payload.extend_from_slice(&cfg.stream_window.to_be_bytes());
     payload.extend_from_slice(&keepalive_ms(cfg).to_be_bytes());
     payload.extend_from_slice(&cfg.reorder_kib().to_be_bytes());
+    if chosen >= INSTANCE_VERSION {
+        payload.extend_from_slice(&instance);
+    }
     let mut msg = vec![0u8; 1024];
     let n = hs.write_message(&payload, &mut msg).map_err(hs_err)?;
     let mut out = MAGIC.to_vec();
@@ -281,6 +315,9 @@ async fn respond_inner<T: AsyncRead + AsyncWrite + Unpin>(
         peer_keepalive,
         peer_reorder << 10,
     )?;
+    if chosen >= INSTANCE_VERSION {
+        est.responder_instance = Some(instance);
+    }
     // No session without the confirmation record.
     let mut sealed = [0u8; CONFIRM_LEN];
     read_exact(t, &mut sealed).await?;
@@ -316,5 +353,6 @@ fn finish(
         peer_reorder,
         session_id,
         join_secret: [0u8; 32],
+        responder_instance: None,
     })
 }

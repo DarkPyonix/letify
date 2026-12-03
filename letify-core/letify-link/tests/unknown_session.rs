@@ -101,6 +101,19 @@ impl Endpoint {
         self.refused.load(Ordering::SeqCst)
     }
 
+    /// Whether this endpoint refused a transport within `limit`. The acceptor counts a refusal
+    /// just after writing it, so the peer can see it a moment before the count rises.
+    async fn has_refused_within(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while self.refused() == 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
     async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
@@ -203,7 +216,10 @@ async fn a_replaced_responder_fails_a_joined_session_within_a_second() {
         matches!(&err, Error::ConnectionLost(why) if why.contains("no longer has this session")),
         "{err}"
     );
-    assert!(second.refused() >= 1, "the new process refused the join");
+    assert!(
+        second.has_refused_within(Duration::from_secs(1)).await,
+        "the new process refused the join"
+    );
     assert!(pm.session().is_closed());
     assert!(matches!(
         pm.session().open_stream().await,
@@ -251,7 +267,10 @@ async fn a_refusal_signed_by_another_key_is_ignored() {
             .is_none(),
         "a refusal that the peer did not sign must not end the session"
     );
-    assert!(forged.refused() >= 1, "the forger answered a join");
+    assert!(
+        forged.has_refused_within(Duration::from_secs(1)).await,
+        "the forger answered a join"
+    );
     assert!(!pm.session().is_closed());
 
     // The real responder, which still holds the session, comes back and the session resumes.

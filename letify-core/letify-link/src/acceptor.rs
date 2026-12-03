@@ -12,13 +12,17 @@ use std::task::{Context, Poll};
 
 use tokio::sync::Notify;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::handshake::{self, Instance};
 use crate::identity::{Identity, NodeId, PeerPolicy};
-use crate::session::{JOIN_PREFIX, Session, SessionId, Transport, WeakSession};
+use crate::keys;
+use crate::session::{
+    JOIN_PREFIX, JOIN_PREFIX_TAGGED, Session, SessionId, Transport, UNKNOWN_MAGIC, WeakSession,
+};
 
 /// Joins of one session that may be in progress at the same time.
 const MAX_PENDING_JOINS: usize = 8;
@@ -40,6 +44,10 @@ pub struct Acceptor {
     /// Woken when a session enters the table, for joins that arrived before it.
     registered: Notify,
     half_open: Arc<AtomicUsize>,
+    /// The random id of this acceptor's table of sessions. A process that starts again has a
+    /// new one, so a join that names another refers to a session this acceptor never had. SPEC.md
+    /// letify-link, Session items 1 and 5.
+    instance: Instance,
 }
 
 /// A live session of the table and the joins in progress for it.
@@ -120,6 +128,7 @@ impl Acceptor {
             sessions: Mutex::new(HashMap::new()),
             registered: Notify::new(),
             half_open: Arc::new(AtomicUsize::new(0)),
+            instance: handshake::new_instance(),
         }
     }
 
@@ -150,7 +159,9 @@ impl Acceptor {
     }
 
     /// Read the start of `transport` and route it. A subflow that names no live session is
-    /// dropped (the transport is closed) and reported as `Error::Subflow`.
+    /// dropped (the transport is closed) and reported as `Error::Subflow`. A version 2 subflow
+    /// that names a session of another instance of this node is first answered with a refusal
+    /// signed by the node key, so its peer fails that session at once.
     pub async fn accept<T: Transport>(&self, mut transport: T) -> Result<Accepted> {
         let _slot = Slot::take(&self.half_open, self.config.max_half_open)
             .ok_or_else(|| Error::Handshake("too many handshakes in progress".into()))?;
@@ -176,6 +187,7 @@ impl Acceptor {
                     self.policy.clone(),
                     self.config.clone(),
                     gauge,
+                    self.instance,
                 )
                 .await?;
                 let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -191,8 +203,16 @@ impl Acceptor {
                 self.registered.notify_waiters();
                 Ok(Accepted::Session(session))
             }
-            b"LLNS" => {
-                let mut rest = [0u8; JOIN_PREFIX - 4];
+            b"LLNS" | b"LLNJ" => {
+                // `LLNJ` is the join of a session of version 2 or later: the prefix carries an
+                // instance tag after the challenge.
+                let tagged = magic == *b"LLNJ";
+                let len = if tagged {
+                    JOIN_PREFIX_TAGGED
+                } else {
+                    JOIN_PREFIX
+                };
+                let mut rest = vec![0u8; len - 4];
                 tokio::time::timeout(
                     self.config.handshake_timeout,
                     transport.read_exact(&mut rest),
@@ -201,12 +221,20 @@ impl Acceptor {
                 .map_err(|_| Error::Subflow("timed out reading the join prefix".into()))?
                 .map_err(|e| Error::Subflow(format!("the transport closed: {e}")))?;
                 let token: [u8; 32] = rest[..32].try_into().unwrap();
-                let challenge: [u8; 16] = rest[32..].try_into().unwrap();
+                let challenge: [u8; 16] = rest[32..48].try_into().unwrap();
+                if tagged && !keys::instance_tag_is_valid(&self.instance, &token, &rest[48..]) {
+                    // The join names a session of another instance of this node, which this
+                    // acceptor can never have: no wait could find it.
+                    self.refuse_unknown(&mut transport, &rest).await;
+                    return Err(Error::Subflow(
+                        "the join names a session of another instance of this node".into(),
+                    ));
+                }
                 // The token names no session to anyone without its secret, so each live
                 // session is asked whether the token is its own. A join can arrive before the
                 // session it names is registered, when its path is faster than the path that
                 // started the session, so it waits for the table to change, up to the
-                // handshake timeout.
+                // handshake timeout. A version 2 join waits only when it names this instance.
                 let deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
                 let (session, pending) = loop {
                     let woken = self.registered.notified();
@@ -239,5 +267,20 @@ impl Acceptor {
                 "the transport does not start with the letify-link magic".into(),
             )),
         }
+    }
+
+    /// Answer a version 2 join whose prefix after the magic is `join` (token, challenge and
+    /// instance tag) with the unknown session refusal: `LLNU` and the node key's signature over
+    /// that prefix. The transport closes when the caller drops it. SPEC.md letify-link, Session
+    /// item 5.
+    async fn refuse_unknown<T: Transport>(&self, transport: &mut T, join: &[u8]) {
+        let mut reply = UNKNOWN_MAGIC.to_vec();
+        reply.extend_from_slice(&self.identity.sign(&keys::unknown_session_message(join)));
+        let _ = tokio::time::timeout(self.config.handshake_timeout, async {
+            transport.write_all(&reply).await?;
+            transport.flush().await?;
+            transport.shutdown().await
+        })
+        .await;
     }
 }
