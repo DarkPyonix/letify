@@ -138,7 +138,7 @@ async fn a_closed_session_is_forgotten_by_the_acceptor() {
     assert!(rig.acceptor.accept(tcp).await.is_err());
 }
 
-/// The 52 bytes a dialer sends first on a new subflow of `a`, through `acceptor`, and the
+/// The 68 bytes a dialer sends first on a new subflow of `a`, through `acceptor`, and the
 /// subflow it added.
 async fn join_through_mitm(a: &Session, acceptor: &Acceptor) -> Vec<u8> {
     let (ta, m_a) = common::duplex_pair();
@@ -148,7 +148,7 @@ async fn join_through_mitm(a: &Session, acceptor: &Acceptor) -> Vec<u8> {
     added.unwrap();
     assert!(matches!(routed, Ok(Accepted::Subflow(_))));
     let prefix = mitm.prefix.lock().unwrap().clone();
-    assert_eq!(prefix.len(), 52);
+    assert_eq!(prefix.len(), 68);
     prefix
 }
 
@@ -158,10 +158,11 @@ async fn join_tokens_differ_per_subflow_and_do_not_reveal_the_session() {
     let (a, b) = pair(&rig).await;
     let one = join_through_mitm(&a, &rig.acceptor).await;
     let two = join_through_mitm(&a, &rig.acceptor).await;
-    assert_eq!(&one[..4], b"LLNS");
+    assert_eq!(&one[..4], b"LLNJ");
     assert_ne!(one[4..36], two[4..36], "the tokens must differ");
     assert_ne!(one[4..20], two[4..20], "no part of a token may repeat");
-    assert_ne!(one[36..], two[36..], "the challenges must differ");
+    assert_ne!(one[36..52], two[36..52], "the challenges must differ");
+    assert_ne!(one[52..], two[52..], "the instance tags must differ");
     let id = b.session_id();
     for prefix in [&one, &two] {
         assert!(
@@ -183,7 +184,7 @@ async fn a_copied_join_on_another_transport_is_refused_and_the_genuine_join_succ
         async move { a.add_subflow(d_cli).await }
     });
     // The observer sees everything the dialer sends before it hears anything.
-    let mut seen = vec![0u8; 52];
+    let mut seen = vec![0u8; 68];
     d_net.read_exact(&mut seen).await.unwrap();
     let mut more = vec![0u8; 4096];
     if let Ok(Ok(n)) = timeout(Duration::from_millis(300), d_net.read(&mut more)).await {

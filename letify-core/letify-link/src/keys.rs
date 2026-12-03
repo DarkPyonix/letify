@@ -68,12 +68,38 @@ pub(crate) fn join_token(secret: &[u8; 32]) -> Result<[u8; 32]> {
 
 /// Whether `token` was made with `secret`.
 pub(crate) fn join_token_is_valid(secret: &[u8; 32], token: &[u8; 32]) -> bool {
-    let mac = join_mac(secret, &token[..16]);
-    // Fold every byte so the comparison does not stop at the first difference.
-    mac.iter()
-        .zip(&token[16..])
-        .fold(0u8, |d, (a, b)| d | (a ^ b))
-        == 0
+    same(&join_mac(secret, &token[..16]), &token[16..])
+}
+
+/// Whether two byte strings are equal, comparing every byte so the time does not tell where
+/// they first differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// The domain prefix of the instance tag of a version 2 join.
+const INSTANCE_DOMAIN: &[u8] = b"letify-link instance v1";
+
+/// The instance tag that a version 2 join with `token` carries for the responder instance
+/// `instance`. It changes with every token, so it does not link two joins to one responder.
+pub(crate) fn instance_tag(instance: &[u8; 32], token: &[u8; 32]) -> [u8; 16] {
+    let mut data = INSTANCE_DOMAIN.to_vec();
+    data.extend_from_slice(token);
+    hmac_blake2s(instance, &data)[..16].try_into().unwrap()
+}
+
+/// Whether `tag` is the instance tag of `instance` for `token`.
+pub(crate) fn instance_tag_is_valid(instance: &[u8; 32], token: &[u8; 32], tag: &[u8]) -> bool {
+    same(&instance_tag(instance, token), tag)
+}
+
+/// The domain prefix of the unknown session refusal.
+const UNKNOWN_SESSION_DOMAIN: &[u8] = b"letify-link unknown session v1";
+
+/// What the node key signs to refuse a version 2 join: the domain prefix, then the join token,
+/// the challenge and the instance tag exactly as the joiner sent them (`join`, 64 bytes).
+pub(crate) fn unknown_session_message(join: &[u8]) -> Vec<u8> {
+    [UNKNOWN_SESSION_DOMAIN, join].concat()
 }
 
 /// The keys of one session, shared by every subflow.

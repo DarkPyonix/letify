@@ -3,8 +3,12 @@
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-/// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// The newest protocol version this crate speaks. Version 2 adds the responder instance id and
+/// the unknown session refusal of SPEC.md letify-link, Session items 1 and 5; version 1 is the
+/// wire of letify-link 3.0, which this crate still speaks.
+pub const PROTOCOL_VERSION: u16 = 2;
+/// The oldest protocol version this crate speaks, so a node of letify-link 3.0 still connects.
+const OLDEST_PROTOCOL_VERSION: u16 = 1;
 
 /// What the application tells the library about the device. It sets the keepalive interval of
 /// a session and the probing of a path manager, see SPEC.md letify-link, Mobile and power
@@ -23,6 +27,7 @@ pub enum PowerState {
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The protocol versions this side supports. The responder picks the highest common one.
+    /// Default 1 to [`PROTOCOL_VERSION`].
     pub versions: RangeInclusive<u16>,
     /// The least bound, in bytes, on the frames kept until the peer acknowledges them. A stream
     /// writer waits while the bound is reached. The bound rises above this with the session's
@@ -108,7 +113,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            versions: PROTOCOL_VERSION..=PROTOCOL_VERSION,
+            versions: OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION,
             max_unacked_bytes: 8 << 20,
             max_unacked_ceiling: 64 << 20,
             stream_window: 32 << 20,

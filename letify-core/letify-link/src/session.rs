@@ -31,7 +31,7 @@ use tokio::task::AbortHandle;
 use crate::config::{Config, PowerState};
 use crate::error::{Error, Result};
 use crate::frame::{self, Frame, HDR, Kind, RECORD_HDR, TAG};
-use crate::handshake::{self, Established};
+use crate::handshake::{self, Established, Instance};
 use crate::identity::{Identity, NodeId, PeerPolicy};
 use crate::keys::{self, Keys};
 use crate::replay::MAX_UNACKED_FRAMES;
@@ -74,9 +74,21 @@ pub(crate) fn gauge_of<T: Transport>(transport: &T) -> Option<Gauge> {
     }
 }
 
+/// The magic of a join in a version 1 session.
 const SUBFLOW_MAGIC: &[u8; 4] = b"LLNS";
-/// The magic, the join token and the challenge that open a subflow.
+/// The magic, the join token and the challenge that open a subflow of a version 1 session.
 pub(crate) const JOIN_PREFIX: usize = 4 + 32 + 16;
+/// The magic of a join in a session of version 2 or later, see SPEC.md letify-link, Session
+/// item 4, Joining.
+const JOIN_MAGIC: &[u8; 4] = b"LLNJ";
+/// The magic, the join token, the challenge and the instance tag that open a subflow of a
+/// session of version 2 or later.
+pub(crate) const JOIN_PREFIX_TAGGED: usize = 4 + 32 + 16 + 16;
+/// The magic of the refusal of a join that names a session of another instance, followed by an
+/// ed25519 signature, see SPEC.md letify-link, Session item 5, Unknown session.
+pub(crate) const UNKNOWN_MAGIC: &[u8; 4] = b"LLNU";
+/// Why a session fails when its peer refused a join with a valid unknown session refusal.
+const UNKNOWN_SESSION: &str = "the peer no longer has this session";
 
 pub(crate) struct Sent {
     bytes: Arc<Vec<u8>>,
@@ -1219,6 +1231,9 @@ pub(crate) struct Shared {
     session_id: SessionId,
     /// Authenticates the join tokens of this session, see SPEC.md letify-link, Session item 4.
     join_secret: [u8; 32],
+    /// The instance id of the responder of this session, in a session of version 2 or later.
+    /// Joins carry a tag of it, see SPEC.md letify-link, Session item 1, Responder instance.
+    responder_instance: Option<Instance>,
     /// Counts every change in the set of subflows, so a path manager can wait for one.
     changes: watch::Sender<u64>,
     /// Origin of the keepalive stamps.
@@ -1798,6 +1813,58 @@ async fn writer_task<W: AsyncWrite + Unpin>(
     }
 }
 
+/// Read the prefix the peer opens a subflow with, after this side sent its own (`sent`), and
+/// return the peer's challenge. A version 2 peer that refuses the join as unknown answers with
+/// a signature instead; a valid one fails the session, see SPEC.md letify-link, Session item 5.
+async fn read_peer_prefix<T: Transport>(
+    shared: &Arc<Shared>,
+    transport: &mut T,
+    sent: &[u8],
+) -> Result<[u8; 16]> {
+    let mut magic = [0u8; 4];
+    transport.read_exact(&mut magic).await?;
+    let instance = shared.responder_instance;
+    if magic == *UNKNOWN_MAGIC && instance.is_some() {
+        let mut signature = [0u8; 64];
+        transport.read_exact(&mut signature).await?;
+        if !shared
+            .peer
+            .verify(&keys::unknown_session_message(&sent[4..]), &signature)
+        {
+            return Err(Error::Subflow(
+                "a refusal that the peer did not sign".into(),
+            ));
+        }
+        let mut st = shared.lock();
+        shared.fail(&mut st, UNKNOWN_SESSION.into());
+        return Err(Error::ConnectionLost(UNKNOWN_SESSION.into()));
+    }
+    let expected = match instance {
+        Some(_) => JOIN_MAGIC,
+        None => SUBFLOW_MAGIC,
+    };
+    if magic != *expected {
+        return Err(Error::Subflow(
+            "the subflow belongs to another session".into(),
+        ));
+    }
+    let len = match instance {
+        Some(_) => JOIN_PREFIX_TAGGED,
+        None => JOIN_PREFIX,
+    };
+    let mut rest = vec![0u8; len - 4];
+    transport.read_exact(&mut rest).await?;
+    let token: [u8; 32] = rest[..32].try_into().unwrap();
+    let owned = keys::join_token_is_valid(&shared.join_secret, &token)
+        && instance.is_none_or(|i| keys::instance_tag_is_valid(&i, &token, &rest[48..]));
+    if !owned {
+        return Err(Error::Subflow(
+            "the subflow belongs to another session".into(),
+        ));
+    }
+    Ok(rest[32..48].try_into().unwrap())
+}
+
 /// How a stream's frames are scheduled against those of other streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Priority {
@@ -1835,18 +1902,22 @@ impl Session {
         config: Config,
     ) -> Result<Session> {
         let gauge = gauge_of(&transport);
-        Self::accept_gauged(transport, identity, policy, config, gauge).await
+        let instance = handshake::new_instance();
+        Self::accept_gauged(transport, identity, policy, config, gauge, instance).await
     }
 
     /// `accept` for a transport that the caller wrapped, with the gauge of the transport inside.
+    /// `instance` is the instance id of the acceptor that owns the session, or a fresh one for
+    /// a session accepted on its own.
     pub(crate) async fn accept_gauged<T: Transport>(
         mut transport: T,
         identity: &Identity,
         policy: PeerPolicy,
         config: Config,
         gauge: Option<Gauge>,
+        instance: Instance,
     ) -> Result<Session> {
-        let est = handshake::respond(&mut transport, identity, &policy, &config).await?;
+        let est = handshake::respond(&mut transport, identity, &policy, &config, instance).await?;
         let session = Self::establish(transport, est, config, false, gauge)?;
         session.close_when_revoked(&policy);
         Ok(session)
@@ -1905,6 +1976,7 @@ impl Session {
             version: est.version,
             session_id: est.session_id,
             join_secret: est.join_secret,
+            responder_instance: est.responder_instance,
             changes: watch::channel(0).0,
             origin: Instant::now(),
             keepalive_ms: AtomicU64::new(own_keepalive_ms),
@@ -2037,8 +2109,9 @@ impl Session {
         self.add_subflow_inner(transport, None).await
     }
 
-    /// Add a subflow whose peer prefix (magic, token and challenge) the caller already read and
-    /// checked, as the acceptor does. `peer_challenge` is the challenge from that prefix.
+    /// Add a subflow whose peer prefix (magic, token, challenge and, from version 2 on, the
+    /// instance tag) the caller already read and checked, as the acceptor does.
+    /// `peer_challenge` is the challenge from that prefix.
     pub(crate) async fn add_subflow_routed<T: Transport>(
         &self,
         transport: T,
@@ -2073,9 +2146,21 @@ impl Session {
         let (peer_next, announced) = tokio::time::timeout(limit, async {
             let mut mine = [0u8; 16];
             getrandom::getrandom(&mut mine).map_err(|e| Error::Subflow(e.to_string()))?;
-            let mut out = SUBFLOW_MAGIC.to_vec();
-            out.extend_from_slice(&keys::join_token(&shared.join_secret)?);
-            out.extend_from_slice(&mine);
+            let token = keys::join_token(&shared.join_secret)?;
+            let mut out = Vec::with_capacity(JOIN_PREFIX_TAGGED);
+            match &shared.responder_instance {
+                Some(instance) => {
+                    out.extend_from_slice(JOIN_MAGIC);
+                    out.extend_from_slice(&token);
+                    out.extend_from_slice(&mine);
+                    out.extend_from_slice(&keys::instance_tag(instance, &token));
+                }
+                None => {
+                    out.extend_from_slice(SUBFLOW_MAGIC);
+                    out.extend_from_slice(&token);
+                    out.extend_from_slice(&mine);
+                }
+            }
             // The challenge of the peer goes into the Hello, so the Hello is valid on the
             // transport that the challenge came from and nowhere else. A side that was
             // routed read the peer's prefix already and answers with its own at once; a side
@@ -2085,18 +2170,8 @@ impl Session {
                 None => {
                     transport.write_all(&out).await?;
                     transport.flush().await?;
-                    out.clear();
-                    let mut head = [0u8; JOIN_PREFIX];
-                    transport.read_exact(&mut head).await?;
-                    let token: [u8; 32] = head[4..36].try_into().unwrap();
-                    if &head[..4] != SUBFLOW_MAGIC
-                        || !keys::join_token_is_valid(&shared.join_secret, &token)
-                    {
-                        return Err(Error::Subflow(
-                            "the subflow belongs to another session".into(),
-                        ));
-                    }
-                    head[36..].try_into().unwrap()
+                    let sent = std::mem::take(&mut out);
+                    read_peer_prefix(&shared, &mut transport, &sent).await?
                 }
             };
             let mut announced = 0;

@@ -110,7 +110,9 @@
 //!
 //! A stream whose session lost every subflow for longer than the resume window fails with an
 //! `io::Error` that wraps [`Error::ConnectionLost`]. Recover it with [`Error::from_io`]. It is
-//! an infrastructure failure and never an application error.
+//! an infrastructure failure and never an application error. A session of protocol version 2
+//! fails the same way at once, without waiting for the resume window, when its responder
+//! restarted and refused a new subflow with a refusal signed by its node key.
 
 #![deny(unnameable_types)]
 
