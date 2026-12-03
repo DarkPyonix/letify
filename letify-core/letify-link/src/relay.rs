@@ -187,6 +187,9 @@ struct Inner {
     shares: Mutex<HashMap<NodeId, Arc<ClientShare>>>,
     serial: AtomicU64,
     preauth: Preauth,
+    /// The instance id this relay names itself by in a version 2 handshake (SPEC Session 4),
+    /// one per relay process like an acceptor's.
+    instance: handshake::Instance,
 }
 
 /// The budget of connections that have not yet sent a request.
@@ -279,6 +282,7 @@ impl Relay {
                     slots: Arc::new(Semaphore::new(cfg_preauth)),
                     per_ip: Mutex::new(HashMap::new()),
                 },
+                instance: handshake::new_instance(),
             }),
         })
     }
@@ -432,7 +436,7 @@ async fn serve(inner: Arc<Inner>, mut tcp: TcpStream, guard: PreauthGuard) -> io
     let deadline = Instant::now() + inner.cfg.handshake_timeout;
     let est = tokio::time::timeout_at(
         deadline,
-        handshake::respond(&mut tcp, &inner.identity, &inner.policy, &inner.link),
+        handshake::respond(&mut tcp, &inner.identity, &inner.policy, &inner.link, inner.instance),
     )
     .await
     .map_err(|_| io_err("no handshake"))?
