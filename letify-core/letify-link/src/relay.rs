@@ -436,7 +436,13 @@ async fn serve(inner: Arc<Inner>, mut tcp: TcpStream, guard: PreauthGuard) -> io
     let deadline = Instant::now() + inner.cfg.handshake_timeout;
     let est = tokio::time::timeout_at(
         deadline,
-        handshake::respond(&mut tcp, &inner.identity, &inner.policy, &inner.link, inner.instance),
+        handshake::respond(
+            &mut tcp,
+            &inner.identity,
+            &inner.policy,
+            &inner.link,
+            inner.instance,
+        ),
     )
     .await
     .map_err(|_| io_err("no handshake"))?
