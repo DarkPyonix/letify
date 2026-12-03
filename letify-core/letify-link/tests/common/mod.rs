@@ -253,7 +253,8 @@ impl Proxy {
 pub enum Prefix {
     /// A session handshake: the header, then the first Noise message.
     Handshake,
-    /// A subflow added to a running session: the magic, the join token and the challenge.
+    /// A subflow added to a running session: the magic, the join token and the challenge, and
+    /// in a version 2 session (magic `LLNJ`) the instance tag.
     Subflow,
 }
 
@@ -293,10 +294,18 @@ impl Mitm {
             async move {
                 let mut head = match prefix {
                     Prefix::Handshake => vec![0u8; 10],
-                    Prefix::Subflow => vec![0u8; 52],
+                    Prefix::Subflow => vec![0u8; 4],
                 };
                 if ar.read_exact(&mut head).await.is_err() {
                     return;
+                }
+                if let Prefix::Subflow = prefix {
+                    let rest = if &head[..] == b"LLNJ" { 64 } else { 48 };
+                    let mut body = vec![0u8; rest];
+                    if ar.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    head.extend_from_slice(&body);
                 }
                 if let Prefix::Handshake = prefix {
                     let mut body = vec![0u8; u16::from_be_bytes([head[8], head[9]]) as usize];
